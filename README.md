@@ -1,0 +1,118 @@
+# Threadport
+
+Threadport routes external messages to application-defined targets and sends replies back to the original discussion. Bind one repository to a project inbox, override an individual issue with a dedicated session, or use the routing library with your own event source.
+
+The project consists of three Rust libraries and a reference HTTP host. It needs no agent runtime, LLM, cloud account or external queue.
+
+| Package | Use it for |
+| --- | --- |
+| [threadport](crates/threadport/src/lib.rs) | Provider-neutral events, generic `Binding<T>`, routing and source/sender traits. Depends only on Serde and thiserror |
+| [threadport-sqlite](crates/sqlite/src/lib.rs) | Durable admission, per-target queues, leases, reply authorization, delayed reports and reconciliation |
+| [threadport-webhooks](crates/webhooks/src) | Signed GitHub and encrypted Feishu text webhooks, plus HTTPS reply clients |
+| [threadport-gateway](examples/gateway/src/main.rs) | A runnable loopback server forwarding approved events to your HTTP application |
+
+## Try it locally
+
+Use stable Rust with edition 2024 support and a C compiler for bundled SQLite. The smoke test also uses Python 3.9+. No real credentials or platform calls are needed.
+
+```sh
+cargo run --locked -p threadport-sqlite --example local
+cargo build --locked -p threadport-gateway
+python3 scripts/smoke.py
+```
+
+[The embedded example](crates/sqlite/examples/local.rs) implements a forum adapter, processes a post, deduplicates a retry and simulates an asynchronous reply. The [smoke test](scripts/smoke.py) runs the actual gateway, a local consumer and a temporary SQLite database. It exercises signed requests, rejection, routing, reply suppression and restart.
+
+## Embed in a Rust project
+
+Use only the packages you need. This example assumes sibling checkouts.
+
+```toml
+[dependencies]
+threadport = { path = "../threadport/crates/threadport" }
+threadport-sqlite = { path = "../threadport/crates/sqlite" }
+threadport-webhooks = { path = "../threadport/crates/webhooks" }
+```
+
+1. Give each installation and tenant a stable, unique connection ID. Verify the platform request before building an `Event`. Implement `Source` for your own transport or call an existing adapter. Never deserialize arbitrary client JSON as a trusted event.
+2. With pure routing, call `threadport::route(&event, &bindings)`. Your target can be a typed enum or an application ID. With SQLite, configure string targets and call `Store::ingest`. Acknowledge the platform after that transaction commits. A duplicate or denied input is a successful admission decision.
+3. Call `claim(now, lease_seconds)`, deliver the input with `Work.id` as the downstream idempotency key and call `complete` with a durable consumer receipt. The original platform reply address stays in the store. Pass an optional immediate reply, or use `report(delivery_id, report_id, text)` later. Report IDs must be stable within the delivery. The ID `initial` is reserved for the immediate reply.
+4. Use `claim_send(connection, now, lease_seconds)`, call the matching `Sender` and persist the outcome with `settle`. No transaction spans an HTTP call. Store operations are synchronous. The gateway moves them off async executor threads.
+
+The consumer decides what a target means. A chat app can map a target to an existing session and a job runner can map it to an inbox. Authorize operations at the target independently. Shared targets share application context, even when return addresses are isolated.
+
+## Run the gateway
+
+[bindings.json](examples/gateway/bindings.json) shows two GitHub bindings. [feishu.json](examples/gateway/feishu.json) shows a Feishu binding. Combine the entries in a single JSON array to run both. Supply environment variables through your process manager or shell.
+
+```sh
+cargo run --locked -p threadport-gateway -- examples/gateway/bindings.json ./queue.sqlite
+```
+
+The host listens on `127.0.0.1:8787` by default. Set `PORT` to override it. For live delivery, put an HTTPS reverse proxy in front of the webhook paths. Preserve the original body bytes and signature headers. The example uses Axum's default body limit. Run one gateway per configuration and database. A restart loads the entire binding set. The host uses one connection per supported provider, named `github` and `feishu`. Library users can instantiate more. Use a new database when changing the account or tenant behind a gateway connection.
+
+### HTTP consumer
+
+Set `CONSUMER_URL` to a trusted HTTPS endpoint or loopback HTTP endpoint, and `CONSUMER_TOKEN` to a shared bearer secret. The gateway sends POST requests with `Authorization: Bearer …` and `Idempotency-Key: <delivery_id>`. The payload looks like this.
+
+```json
+{
+  "delivery_id": "afc37bd5-cb75-4c9b-b6bb-d706fc32fd32",
+  "binding": "review-42",
+  "target": "session:review",
+  "can_reply": false,
+  "event": {
+    "connection": "github", "id": "100:comment:7",
+    "path": ["100", "42"], "actor": "123",
+    "addressed": true, "from_self": false,
+    "text": "@helper review", "reply_to": null
+  }
+}
+```
+
+Return 2xx with a JSON object such as `{"receipt":"turn-87","reply":"Accepted"}`. Persist the idempotency key and return the same receipt and optional reply for a retry. The gateway ignores replies on input-only bindings. The sample uses a 15 second consumer timeout, four workers and up to six attempts for transport failures, 408, 429 or 5xx. Long-running applications should acknowledge durable acceptance quickly. The embedded store supports delayed reports. This HTTP example only accepts the immediate response.
+
+### Binding semantics
+
+| Field | Meaning |
+|---|---|
+| `id` | Unique identifier for this rule |
+| `connection` | Installation and tenant namespace |
+| `path` | Nonempty array of exact address segments, broadest first |
+| `target` | Application-owned queue key. Equal targets share FIFO submission order |
+| `actors` | Explicit list of allowed platform IDs. An empty list denies everyone |
+| `enabled` | A disabled rule still shadows wider rules |
+| `require_addressed` | Require the provider's mention or direct-message signal |
+| `reply` | Allow replies to the original message. No automatic mirroring of other activity |
+
+The longest matching path wins before access checks. A denial never falls through to a wider binding. Duplicate scopes and IDs are rejected. Removing a rule exposes the parent scope to future events. Pause it instead to continue blocking that scope. Configuration changes permanently fence pending work when the matched rule changes, including narrower overrides. They cannot recall an already submitted external request.
+
+### GitHub.com
+
+Use `POST /hooks/github`. Supply `GITHUB_WEBHOOK_SECRET`, `GITHUB_BOT_LOGIN` (without @) and `GITHUB_BOT_ID` (numeric). Enable `GITHUB_REPLY_TOKEN` only when replies are enabled. It must be authorized for the relevant repositories and comment operations. The reply client checks the repository ID before posting and refuses redirects.
+
+- Supported inputs are newly opened issues and PRs, new issue/PR comments and new PR review comments. The event body must contain text. Sender and author must match. Edits, bots and review summaries are ignored.
+- Paths are `["repository_id"]`, `["repository_id","number"]` or `["repository_id","number","root_review_comment_id"]`. Actors are numeric user IDs encoded as strings. Explicit addressing requires the first whitespace-delimited token to be `@login`, optionally followed by a comma or colon.
+- The adapter validates [GitHub's webhook HMAC](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) and distinguishes [ordinary comments](https://docs.github.com/en/rest/issues/comments) from [review threads](https://docs.github.com/en/rest/pulls/comments). Keep an operational process for missed webhook deliveries. The host does not poll repository history.
+
+### Feishu
+
+Use `POST /hooks/feishu` with encrypted callbacks. Set `FEISHU_APP_ID`, `FEISHU_TENANT_KEY`, `FEISHU_BOT_OPEN_ID`, `FEISHU_ENCRYPT_KEY` and `FEISHU_VERIFICATION_TOKEN`. For replies set `FEISHU_APP_SECRET` for a self-built app. The example obtains a tenant token on each send.
+
+- Subscribe to `im.message.receive_v1` schema 2.0. Only text from human users is handled. The adapter checks the signature, five-minute timestamp window, verification token, app and tenant. The encrypted URL challenge may use token verification alone and cannot produce an event. See [Feishu event verification and decryption](https://open.feishu.cn/document/server-docs/event-subscription-guide/event-subscription-configure-/encrypt-key-encryption-configuration-case).
+- Paths use `["chat_id"]` or `["chat_id","root_message_id"]`. The root defaults to the message itself. Actors are user Open IDs. Direct chats and structured mentions of the bot count as addressed. Replies use the incoming message ID. See the [Feishu message model](https://open.feishu.cn/document/server-docs/im-v1/message/intro) and [message API](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1).
+
+## Recovery and operating limits
+
+- The queue uses one local SQLite file with WAL. Use a private directory with restricted permissions. Accepted text, receipts and reply addresses are stored in plaintext. Denied events retain the key and decision. There is no automatic retention policy. Protect backups and plan data retention before deployment.
+- A stable `(connection, event ID)` identifies an admission, including denials. The adapter must distinguish revisions that require separate handling. Expired consumer leases are reclaimed with the same delivery ID. Use `renew` for slow consumers. A stale worker cannot settle a newer lease. Downstream idempotency is required, including after a crash.
+- A reply whose send might have succeeded enters `unknown`. An expired sending lease also becomes unknown when recovered. Check `unknown_sends`, verify the provider receipt, then call `reconcile`. Choose `Retryable` only when it is known that nothing was posted. A later report on that delivery waits for reconciliation. Inspect `delivery_status` and `send_status` for independent execution and posting receipts.
+- This release is a single-host foundation. It has no distributed ownership transfer, permission UI, attachment forwarding, automatic credential rotation or provider history recovery. Tests use fixtures and local HTTP servers. Live platform accounts are separate integration checks.
+
+## Development
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```

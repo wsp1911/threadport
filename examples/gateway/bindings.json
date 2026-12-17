@@ -1,0 +1,22 @@
+[
+  {
+    "id": "review-42",
+    "connection": "github",
+    "path": ["100", "42"],
+    "target": "session:review",
+    "actors": ["123"],
+    "enabled": true,
+    "require_addressed": true,
+    "reply": false
+  },
+  {
+    "id": "project",
+    "connection": "github",
+    "path": ["100"],
+    "target": "inbox:project",
+    "actors": ["123"],
+    "enabled": true,
+    "require_addressed": true,
+    "reply": false
+  }
+]

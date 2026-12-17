@@ -1,0 +1,12 @@
+[
+  {
+    "id": "team",
+    "connection": "feishu",
+    "path": ["oc_example"],
+    "target": "session:team",
+    "actors": ["ou_example"],
+    "enabled": true,
+    "require_addressed": true,
+    "reply": true
+  }
+]
