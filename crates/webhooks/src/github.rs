@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 use threadport::{Event, Inbound, Outcome, Reply, Sender, Source};
 
+mod api;
+pub use api::*;
+
 pub struct Request<'a> {
     pub body: &'a [u8],
     pub signature: &'a str,
@@ -97,50 +100,76 @@ impl Source for Github {
         }
         let actor = number(&v, "/sender/id")?;
         if number(object, "/user/id")? != actor {
-            return Ok(Inbound::Ignored);
+            return Err(Error::Unauthorized);
         }
-        let repo = field(&v, "/repository/full_name")?;
-        if !repo_name(repo) {
-            return Err(Error::Payload);
-        }
-        let repository_id = number(&v, "/repository/id")?;
-        let n = number(item, "/number")?;
-        let id = number(object, "/id")?;
-        let review = (kind == "review").then(|| object["in_reply_to_id"].as_u64().unwrap_or(id));
-        let mut path = vec![repository_id.to_string(), n.to_string()];
-        if let Some(root) = review {
-            path.push(root.to_string());
-        }
-        let text = object["body"].as_str().unwrap_or_default();
-        if text.trim().is_empty() {
-            return Ok(Inbound::Ignored);
-        }
-        // Require a leading command, avoiding mentions in examples or quoted discussions.
-        let addressed = text
-            .split_whitespace()
-            .next()
-            .and_then(|s| s.strip_prefix('@'))
-            .is_some_and(|s| {
-                s.trim_end_matches([',', ':', '，', '：'])
-                    .eq_ignore_ascii_case(&self.login)
-            });
-        let address = Address {
-            repo: repo.into(),
-            repository_id,
-            number: n,
-            review,
-        };
-        Ok(Inbound::Message(Event {
-            connection: self.connection.clone(),
-            id: format!("{repository_id}:{kind}:{id}"),
-            path,
-            actor: actor.to_string(),
-            addressed,
-            from_self: actor == self.bot_id,
-            text: text.into(),
-            reply_to: Some(serde_json::to_string(&address).map_err(|_| Error::Payload)?),
-        }))
+        normalize(
+            &self.connection,
+            &self.login,
+            self.bot_id,
+            kind,
+            object,
+            &v["repository"],
+            number(item, "/number")?,
+        )
     }
+}
+
+fn normalize(
+    connection: &str,
+    login: &str,
+    bot_id: u64,
+    kind: &str,
+    object: &Value,
+    repository: &Value,
+    n: u64,
+) -> Result<Inbound, Error> {
+    let actor = number(object, "/user/id")?;
+    let repo = field(repository, "/full_name")?;
+    if !repo_name(repo) {
+        return Err(Error::Payload);
+    }
+    let repository_id = number(repository, "/id")?;
+
+    // REST's issue view of a PR uses a different object ID from a PR webhook.
+    let id = if kind == "pr" {
+        n
+    } else {
+        number(object, "/id")?
+    };
+    let review = (kind == "review").then(|| object["in_reply_to_id"].as_u64().unwrap_or(id));
+    let mut path = vec![repository_id.to_string(), n.to_string()];
+    if let Some(root) = review {
+        path.push(root.to_string());
+    }
+    let text = object["body"].as_str().unwrap_or_default();
+    if text.trim().is_empty() {
+        return Ok(Inbound::Ignored);
+    }
+    // Require a leading command, avoiding mentions in examples or quoted discussions.
+    let addressed = text
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.strip_prefix('@'))
+        .is_some_and(|s| {
+            s.trim_end_matches([',', ':', '，', '：'])
+                .eq_ignore_ascii_case(login)
+        });
+    let address = Address {
+        repo: repo.into(),
+        repository_id,
+        number: n,
+        review,
+    };
+    Ok(Inbound::Message(Event {
+        connection: connection.into(),
+        id: format!("{repository_id}:{kind}:{id}"),
+        path,
+        actor: actor.to_string(),
+        addressed,
+        from_self: actor == bot_id,
+        text: text.into(),
+        reply_to: Some(serde_json::to_string(&address).map_err(|_| Error::Payload)?),
+    }))
 }
 
 pub struct GithubSender {

@@ -116,3 +116,21 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
+
+### GitHub without a public callback
+
+Use `threadport_webhooks::github::Api` with a credential supplied by your host.
+Resolve `account()`, `repository("owner/name")` (also accepts GitHub URLs) and
+`user("login")` when granting access. Store the numeric identities separately
+from the labels. Reject unexpected changes before reusing a grant.
+
+For each repository and each of `Stream::ALL`, persist a separate JSON
+`Cursor::new(&repository, &account, stream, start_unix_seconds)` before polling.
+Call `api.poll(connection, &account, &repository, &cursor)`. Admit every event
+to the durable inbox before saving `batch.next`. Retries overlap by five seconds
+and use the same logical event IDs as webhooks. The issues feed includes PRs.
+The two comment feeds cover general discussion and inline reviews. Only new
+objects are delivered. Deleted objects between polls cannot be recovered.
+Respect `minimum_interval` and `ApiError::Limited`, and back off on failure.
+The caller owns scheduling, cancellation, vault access and storage. Replies
+use `api.sender(connection)` and the original verified return address.
