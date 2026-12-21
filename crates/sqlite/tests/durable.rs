@@ -126,6 +126,10 @@ fn narrow_override_permanently_revokes_old_work_and_replies() {
         .complete(&w, 1, "accepted", Some("done"))
         .unwrap()
         .unwrap();
+    assert!(s.delivered_event("other", &w.id).unwrap().is_none());
+    let delivered = s.delivered_event(&w.target, &w.id).unwrap().unwrap();
+    assert_eq!(delivered, w.event);
+    assert!(delivered.reply_to.is_none());
     s.ingest(&message("a", "2")).unwrap();
     let waiting = s.claim(2, 10).unwrap().unwrap();
     let mut child = rule("a", "child");
@@ -134,6 +138,7 @@ fn narrow_override_permanently_revokes_old_work_and_replies() {
     s.configure(&[rule("a", "one"), child]).unwrap();
     s.configure(&[rule("a", "one")]).unwrap();
     assert!(s.send_status(&out).unwrap().revoked);
+    assert!(s.delivered_event(&w.target, &w.id).unwrap().is_none());
     assert!(s.claim_send("team", 4, 1).unwrap().is_none());
     assert!(matches!(
         s.report(&w.id, "another", "hi"),

@@ -301,6 +301,25 @@ impl Store {
         Ok(id)
     }
 
+    /// Resolve only completed, still-authorized input for its original consumer.
+    /// Keep routing capabilities private, just as for claim().
+    pub fn delivered_event(&self, target: &str, id: &str) -> Result<Option<Event>> {
+        let raw: Option<String> = self
+            .0
+            .query_row(
+                "SELECT event FROM inbox WHERE id=? AND target=? AND state='done' AND revoked=0",
+                params![id, target],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|text| {
+            let mut event: Event = serde_json::from_str(&text)?;
+            event.reply_to = None;
+            Ok(event)
+        })
+        .transpose()
+    }
+
     pub fn delivery_status(&self, id: &str) -> Result<Status> {
         status(
             &self.0,

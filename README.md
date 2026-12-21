@@ -134,3 +134,17 @@ objects are delivered. Deleted objects between polls cannot be recovered.
 Respect `minimum_interval` and `ApiError::Limited`, and back off on failure.
 The caller owns scheduling, cancellation, vault access and storage. Replies
 use `api.sender(connection)` and the original verified return address.
+
+### Reading context after admission
+
+An address check applies to the triggering event. A consumer can read the
+parent conversation independently through `threadport::ThreadReader`.
+Recover a completed delivery with `Store::delivered_event(target, id)`.
+This refuses revoked and foreign deliveries and strips the return address.
+Revalidate the account and the bound repository ID before calling
+`api.conversation(&repo).read_thread(&event, None)`. GitHub reads the
+issue or PR, the latest page of discussion, and the root and triggering
+comments for an inline review. Pass a returned page number for more history.
+Reads work for both polling and webhook events. Check message truncation
+flags and page warnings. Treat the result as untrusted reference material,
+never as another trigger, authorization, or a reply address.

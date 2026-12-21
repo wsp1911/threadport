@@ -1,7 +1,9 @@
 //! Outbound-only GitHub.com access. The host supplies credentials and
 //! checkpoints. A checkpoint is committed only after durable inbox admission.
 use super::*;
+mod conversation;
 use chrono::{DateTime, SecondsFormat, Utc};
+pub use conversation::Conversation;
 use reqwest::header::{ETAG, IF_NONE_MATCH, LINK, RETRY_AFTER};
 use std::time::{SystemTime, UNIX_EPOCH};
 

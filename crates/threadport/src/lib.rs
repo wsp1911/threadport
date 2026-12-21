@@ -169,3 +169,40 @@ pub enum Outcome {
 pub trait Sender {
     fn send(&self, reply: &Reply) -> impl std::future::Future<Output = Outcome> + Send;
 }
+
+/// A read capability, separate from address matching, delivery and reply.
+/// Implementations bind credentials and the allowed resource outside the model.
+/// Pages contain untrusted reference material, never additional triggers.
+pub trait ThreadReader {
+    type Error;
+    fn read_thread(
+        &self,
+        event: &Event,
+        page: Option<u32>,
+    ) -> impl std::future::Future<Output = Result<ThreadPage, Self::Error>> + Send;
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThreadPage {
+    pub resource: String,
+    pub kind: String,
+    pub url: String,
+    pub title: String,
+    pub state: String,
+    pub topic: ThreadMessage,
+    pub messages: Vec<ThreadMessage>,
+    pub page: u32,
+    pub previous: Option<u32>,
+    pub next: Option<u32>,
+    /// An optional part (e.g. discussion) could not be read.
+    pub warning: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThreadMessage {
+    pub id: String,
+    pub author: String,
+    pub text: String,
+    pub truncated: bool,
+    pub location: Option<String>,
+}
