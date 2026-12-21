@@ -91,7 +91,7 @@ The longest matching path wins before access checks. A denial never falls throug
 
 Use `POST /hooks/github`. Supply `GITHUB_WEBHOOK_SECRET`, `GITHUB_BOT_LOGIN` (without @) and `GITHUB_BOT_ID` (numeric). Enable `GITHUB_REPLY_TOKEN` only when replies are enabled. It must be authorized for the relevant repositories and comment operations. The reply client checks the repository ID before posting and refuses redirects.
 
-- Supported inputs are newly opened issues and PRs, new issue/PR comments and new PR review comments. The event body must contain text. Sender and author must match. Edits, bots and review summaries are ignored.
+- Supported inputs include newly opened issues and PRs, new issue/PR comments, inline review comments and submitted reviews. Approvals and change requests can have empty bodies. A comment-only review needs text. Sender and author must match. Edits and bots are ignored.
 - Paths are `["repository_id"]`, `["repository_id","number"]` or `["repository_id","number","root_review_comment_id"]`. Actors are numeric user IDs encoded as strings. Explicit addressing requires the first whitespace-delimited token to be `@login`, optionally followed by a comma or colon.
 - The adapter validates [GitHub's webhook HMAC](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) and distinguishes [ordinary comments](https://docs.github.com/en/rest/issues/comments) from [review threads](https://docs.github.com/en/rest/pulls/comments). Keep an operational process for missed webhook deliveries. The host does not poll repository history.
 
@@ -134,6 +134,15 @@ objects are delivered. Deleted objects between polls cannot be recovered.
 Respect `minimum_interval` and `ApiError::Limited`, and back off on failure.
 The caller owns scheduling, cancellation, vault access and storage. Replies
 use `api.sender(connection)` and the original verified return address.
+
+### Watching a specific pull request
+
+Use `Api::pull_status` to check repository identity, author, head and lifecycle
+state. For a verified pull request, `review_page` returns submitted reviews
+with the same event IDs as webhooks. Admit them through the usual bindings.
+Start at page one, advance after a full page and revisit the last partial page.
+Use `check_runs` for the verified head SHA. The application owns watch selection,
+checkpoints, failure policy and whether to resume a task.
 
 ### Reading context after admission
 

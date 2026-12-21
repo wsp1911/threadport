@@ -1,4 +1,4 @@
-//! GitHub.com repository webhooks. Created comments and newly opened issues / PRs only.
+//! GitHub.com repository webhooks. New issues, PRs, comments and submitted reviews.
 use crate::{Error, field, http, result, slug};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -90,6 +90,7 @@ impl Source for Github {
             ("issues", "opened") => ("issue", &v["issue"], &v["issue"]),
             ("pull_request", "opened") => ("pr", &v["pull_request"], &v["pull_request"]),
             ("issue_comment", "created") => ("comment", &v["comment"], &v["issue"]),
+            ("pull_request_review", "submitted") => ("verdict", &v["review"], &v["pull_request"]),
             ("pull_request_review_comment", "created") => {
                 ("review", &v["comment"], &v["pull_request"])
             }
@@ -141,12 +142,27 @@ fn normalize(
     if let Some(root) = review {
         path.push(root.to_string());
     }
-    let text = object["body"].as_str().unwrap_or_default();
+    let raw = object["body"].as_str().unwrap_or_default();
+    let verdict;
+    let text = if kind == "verdict" {
+        let state = field(object, "/state")?.to_ascii_lowercase();
+        if !matches!(
+            state.as_str(),
+            "approved" | "changes_requested" | "commented"
+        ) || (state == "commented" && raw.trim().is_empty())
+        {
+            return Ok(Inbound::Ignored);
+        }
+        verdict = format!("GitHub review ({state}): {raw}");
+        &verdict
+    } else {
+        raw
+    };
     if text.trim().is_empty() {
         return Ok(Inbound::Ignored);
     }
     // Require a leading command, avoiding mentions in examples or quoted discussions.
-    let addressed = text
+    let addressed = raw
         .split_whitespace()
         .next()
         .and_then(|s| s.strip_prefix('@'))
