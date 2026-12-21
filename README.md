@@ -148,3 +148,8 @@ comments for an inline review. Pass a returned page number for more history.
 Reads work for both polling and webhook events. Check message truncation
 flags and page warnings. Treat the result as untrusted reference material,
 never as another trigger, authorization, or a reply address.
+
+For Feishu, the authenticated `FeishuSender` also implements `ThreadReader`.
+It resolves the original text and direct parent of a reply by message ID.
+The app must have access to those messages. It checks the chat and root
+before returning context and does not scan the rest of the group.

@@ -5,7 +5,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use threadport::{Event, Inbound, Outcome, Reply, Sender, Source};
+use threadport::{
+    Event, Inbound, Outcome, Reply, Sender, Source, ThreadMessage, ThreadPage, ThreadReader,
+};
 
 pub struct Request<'a> {
     pub body: &'a [u8],
@@ -161,11 +163,8 @@ pub struct FeishuSender {
     client: reqwest::Client,
     base: String,
 }
-impl Sender for FeishuSender {
-    async fn send(&self, reply: &Reply) -> Outcome {
-        if reply.connection != self.connection || !slug(&reply.address) {
-            return Outcome::Rejected;
-        }
+impl FeishuSender {
+    async fn access_token(&self) -> Result<String, Outcome> {
         let auth = self
             .client
             .post(format!(
@@ -176,19 +175,121 @@ impl Sender for FeishuSender {
             .send()
             .await;
         let Ok(auth) = auth else {
-            return Outcome::Retryable;
+            return Err(Outcome::Retryable);
         };
         if auth.status().is_server_error() || auth.status().as_u16() == 429 {
-            return Outcome::Retryable;
+            return Err(Outcome::Retryable);
         }
         if !auth.status().is_success() {
-            return Outcome::Rejected;
+            return Err(Outcome::Rejected);
         }
         let Ok(auth) = auth.json::<Value>().await else {
-            return Outcome::Retryable;
+            return Err(Outcome::Retryable);
         };
         let Ok(token) = field(&auth, "/tenant_access_token") else {
+            return Err(Outcome::Rejected);
+        };
+        Ok(token.to_owned())
+    }
+    async fn message(&self, token: &str, chat: &str, id: &str, root: &str) -> Result<Value, Error> {
+        if !slug(id) {
+            return Err(Error::Payload);
+        }
+        let result = self
+            .client
+            .get(format!("{}/im/v1/messages/{id}", self.base))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|_| Error::Payload)?
+            .error_for_status()
+            .map_err(|_| Error::Unauthorized)?
+            .json::<Value>()
+            .await
+            .map_err(|_| Error::Payload)?;
+        let m = &result["data"]["items"][0];
+        if result["code"] != 0
+            || m["chat_id"] != chat
+            || m["message_id"] != id
+            || m["deleted"] == true
+            || (id != root && m["root_id"] != root)
+        {
+            return Err(Error::Unauthorized);
+        }
+        Ok(m.clone())
+    }
+}
+
+fn text_message(value: &Value) -> Result<ThreadMessage, Error> {
+    if value["msg_type"] != "text" {
+        return Err(Error::Payload);
+    }
+    let v: Value =
+        serde_json::from_str(field(value, "/body/content")?).map_err(|_| Error::Payload)?;
+    let raw = field(&v, "/text")?;
+    let text: String = raw.chars().take(6000).collect();
+    Ok(ThreadMessage {
+        id: field(value, "/message_id")?.into(),
+        author: field(value, "/sender/id")?.into(),
+        truncated: raw.len() != text.len(),
+        text,
+        location: None,
+    })
+}
+
+impl ThreadReader for FeishuSender {
+    type Error = Error;
+    async fn read_thread(&self, event: &Event, page: Option<u32>) -> Result<ThreadPage, Error> {
+        let [chat, root] = event.path.as_slice() else {
+            return Err(Error::Payload);
+        };
+        if event.connection != self.connection
+            || !slug(root)
+            || !slug(&event.id)
+            || page.unwrap_or(1) != 1
+        {
+            return Err(Error::Payload);
+        }
+        let token = self.access_token().await.map_err(|_| Error::Unauthorized)?;
+        let source = self.message(&token, chat, &event.id, root).await?;
+        let topic = if root == &event.id {
+            text_message(&source)?
+        } else {
+            text_message(&self.message(&token, chat, root, root).await?)?
+        };
+        let mut messages = vec![];
+        if let Some(parent) = source["parent_id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && *id != root && *id != event.id)
+        {
+            messages.push(text_message(
+                &self.message(&token, chat, parent, root).await?,
+            )?);
+        }
+        Ok(ThreadPage {
+            resource: root.clone(),
+            kind: "message".into(),
+            url: String::new(),
+            title: String::new(),
+            state: String::new(),
+            topic,
+            messages,
+            page: 1,
+            previous: None,
+            next: None,
+            warning: None,
+        })
+    }
+}
+
+impl Sender for FeishuSender {
+    async fn send(&self, reply: &Reply) -> Outcome {
+        if reply.connection != self.connection || !slug(&reply.address) {
             return Outcome::Rejected;
+        }
+        let token = match self.access_token().await {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
         };
         let url = format!("{}/im/v1/messages/{}/reply", self.base, reply.address);
         let data = json!({"msg_type":"text","content":json!({"text":reply.text}).to_string(),"uuid":reply.id});
@@ -216,6 +317,10 @@ mod tests {
                 "/auth/v3/tenant_access_token/internal",
                 post(|| async { Json(json!({"tenant_access_token":"access"})) }),
             )
+            .route("/im/v1/messages/{id}",axum::routing::get(|axum::extract::Path(id):axum::extract::Path<String>, h:HeaderMap|async move{
+                assert_eq!(h["authorization"],"Bearer access");
+                Json(json!({"code":0,"data":{"items":[{"message_id":id,"root_id":"om_0","parent_id":"om_2","chat_id":"room","msg_type":"text","sender":{"id":"alice"},"body":{"content":"{\"text\":\"issue\"}"}}]}}))
+            }))
             .route(
                 "/im/v1/messages/om_1/reply",
                 post(|h: HeaderMap, Json(body): Json<Value>| async move {
@@ -246,6 +351,23 @@ mod tests {
             text: "test".into(),
         };
         assert_eq!(sender.send(&reply).await, Outcome::Sent("sent".into()));
+        let mut event = Event {
+            connection: "chat".into(),
+            id: "om_1".into(),
+            path: vec!["room".into(), "om_0".into()],
+            actor: "alice".into(),
+            text: "@helper".into(),
+            addressed: true,
+            from_self: false,
+            reply_to: None,
+        };
+        let context = sender.read_thread(&event, None).await.unwrap();
+        assert_eq!(context.topic.id, "om_0");
+        assert_eq!(context.messages[0].id, "om_2");
+        event.path[0] = "another".into();
+        assert!(sender.read_thread(&event, None).await.is_err());
+        event.path = vec!["room".into(), "unrelated".into()];
+        assert!(sender.read_thread(&event, None).await.is_err());
         server.abort();
     }
 }
