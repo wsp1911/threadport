@@ -8,7 +8,7 @@ The project consists of three Rust libraries and a reference HTTP host. It needs
 | --- | --- |
 | [threadport](crates/threadport/src/lib.rs) | Provider-neutral events, generic `Binding<T>`, routing and source/sender traits. Depends only on Serde and thiserror |
 | [threadport-sqlite](crates/sqlite/src/lib.rs) | Durable admission, per-target queues, leases, reply authorization, delayed reports and reconciliation |
-| [threadport-webhooks](crates/webhooks/src) | Signed GitHub and encrypted Feishu text webhooks, plus HTTPS reply clients |
+| [threadport-webhooks](crates/webhooks/src) | GitHub and Feishu webhooks, optional Feishu WebSocket and directory, HTTPS reply clients |
 | [threadport-gateway](examples/gateway/src/main.rs) | A runnable loopback server forwarding approved events to your HTTP application |
 
 ## Try it locally
@@ -97,7 +97,19 @@ Use `POST /hooks/github`. Supply `GITHUB_WEBHOOK_SECRET`, `GITHUB_BOT_LOGIN` (wi
 
 ### Feishu
 
-Use `POST /hooks/feishu` with encrypted callbacks. Set `FEISHU_APP_ID`, `FEISHU_TENANT_KEY`, `FEISHU_BOT_OPEN_ID`, `FEISHU_ENCRYPT_KEY` and `FEISHU_VERIFICATION_TOKEN`. For replies set `FEISHU_APP_SECRET` for a self-built app. The example obtains a tenant token on each send.
+For an outbound connection enable the `feishu-ws` feature of
+`threadport-webhooks` and create a `feishu::app::App` with the connection
+name and self-built app credentials. Call `directory()` to identify the bot,
+list internal `groups()` and look up `members(chat_id)`. Store the selected
+tenant key and bot Open ID with the binding. Use `App::listen` with these
+identities, a delivery callback and a connection state callback. Return
+`true` after durable acceptance or intentional rejection, and `false` to
+request redelivery. Dropping the future stops reconnects. `App::sender()`
+supports replies and context reads. Use one listener per app and route to
+multiple bindings in the host. Subscribe to `im.message.receive_v1` via
+a long connection in Feishu. No public callback URL is needed.
+
+The example gateway uses webhooks. Use `POST /hooks/feishu` with encrypted callbacks. Set `FEISHU_APP_ID`, `FEISHU_TENANT_KEY`, `FEISHU_BOT_OPEN_ID`, `FEISHU_ENCRYPT_KEY` and `FEISHU_VERIFICATION_TOKEN`. For replies set `FEISHU_APP_SECRET` for a self-built app. The example obtains a tenant token on each send.
 
 - Subscribe to `im.message.receive_v1` schema 2.0. Only text from human users is handled. The adapter checks the signature, five-minute timestamp window, verification token, app and tenant. The encrypted URL challenge may use token verification alone and cannot produce an event. See [Feishu event verification and decryption](https://open.feishu.cn/document/server-docs/event-subscription-guide/event-subscription-configure-/encrypt-key-encryption-configuration-case).
 - Paths use `["chat_id"]` or `["chat_id","root_message_id"]`. The root defaults to the message itself. Actors are user Open IDs. Direct chats and structured mentions of the bot count as addressed. Replies use the incoming message ID. See the [Feishu message model](https://open.feishu.cn/document/server-docs/im-v1/message/intro) and [message API](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1).

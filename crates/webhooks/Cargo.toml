@@ -3,7 +3,14 @@ name = "threadport-webhooks"
 version.workspace = true
 edition.workspace = true
 
+[features]
+feishu-ws = ["dep:futures-util", "dep:prost", "dep:tokio", "dep:tokio-tungstenite"]
+
 [dependencies]
+futures-util = { version = "0.3", features = ["sink"], optional = true }
+prost = { version = "0.14", optional = true }
+tokio = { workspace = true, optional = true }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect","rustls-tls-webpki-roots"], optional = true }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 serde.workspace = true
 thiserror.workspace = true

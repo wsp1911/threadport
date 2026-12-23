@@ -1,4 +1,8 @@
-//! Encrypted Feishu event subscriptions (schema 2.0), text messages only.
+//! Feishu event subscriptions (schema 2.0), text messages only.
+#[cfg(feature = "feishu-ws")]
+pub mod app;
+#[cfg(feature = "feishu-ws")]
+mod socket;
 use crate::{Error, field, http, result, slug};
 use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -120,40 +124,56 @@ impl Source for Feishu {
         }
         let h = &v["header"];
         self.verify_token(&h["token"])?;
-        if h["app_id"] != self.app_id || h["tenant_key"] != self.tenant {
-            return Err(Error::Unauthorized);
-        }
-        if v["schema"] != "2.0" || h["event_type"] != "im.message.receive_v1" {
-            return Ok(Inbound::Ignored);
-        }
-        let sender = &v["event"]["sender"];
-        let m = &v["event"]["message"];
-        if sender["sender_type"] != "user" || m["message_type"] != "text" {
-            return Ok(Inbound::Ignored);
-        }
-        let actor = field(sender, "/sender_id/open_id")?;
-        let id = field(m, "/message_id")?;
-        let root = m["root_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(id);
-        let content: Value =
-            serde_json::from_str(field(m, "/content")?).map_err(|_| Error::Payload)?;
-        let addressed = m["chat_type"] == "p2p"
-            || m["mentions"]
-                .as_array()
-                .is_some_and(|items| items.iter().any(|i| i["id"]["open_id"] == self.bot_open_id));
-        Ok(Inbound::Message(Event {
-            connection: self.connection.clone(),
-            id: id.into(),
-            path: vec![field(m, "/chat_id")?.into(), root.into()],
-            actor: actor.into(),
-            addressed,
-            from_self: actor == self.bot_open_id,
-            text: field(&content, "/text")?.into(),
-            reply_to: Some(id.into()),
-        }))
+        normalize(
+            &v,
+            &self.connection,
+            &self.app_id,
+            &self.tenant,
+            &self.bot_open_id,
+        )
     }
+}
+
+fn normalize(
+    v: &Value,
+    connection: &str,
+    app_id: &str,
+    tenant: &str,
+    bot_open_id: &str,
+) -> Result<Inbound, Error> {
+    let h = &v["header"];
+    if h["app_id"] != app_id || h["tenant_key"] != tenant {
+        return Err(Error::Unauthorized);
+    }
+    if v["schema"] != "2.0" || h["event_type"] != "im.message.receive_v1" {
+        return Ok(Inbound::Ignored);
+    }
+    let sender = &v["event"]["sender"];
+    let m = &v["event"]["message"];
+    if sender["sender_type"] != "user" || m["message_type"] != "text" {
+        return Ok(Inbound::Ignored);
+    }
+    let actor = field(sender, "/sender_id/open_id")?;
+    let id = field(m, "/message_id")?;
+    let root = m["root_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id);
+    let content: Value = serde_json::from_str(field(m, "/content")?).map_err(|_| Error::Payload)?;
+    let addressed = m["chat_type"] == "p2p"
+        || m["mentions"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|i| i["id"]["open_id"] == bot_open_id));
+    Ok(Inbound::Message(Event {
+        connection: connection.to_owned(),
+        id: id.into(),
+        path: vec![field(m, "/chat_id")?.into(), root.into()],
+        actor: actor.into(),
+        addressed,
+        from_self: actor == bot_open_id,
+        text: field(&content, "/text")?.into(),
+        reply_to: Some(id.into()),
+    }))
 }
 
 pub struct FeishuSender {
