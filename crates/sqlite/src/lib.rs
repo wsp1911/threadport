@@ -76,6 +76,14 @@ fn rules(db: &Connection, connection: Option<&str>) -> Result<Vec<Binding>> {
         .collect()
 }
 
+// Only these two preferences can change without invalidating the original
+// authorization. Compare all other fields, including future additions.
+fn access_only(mut rule: Binding) -> Binding {
+    rule.require_addressed = false;
+    rule.reply = false;
+    rule
+}
+
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let db = Connection::open(path)?;
@@ -97,6 +105,8 @@ impl Store {
 
     /// Replace the complete configuration for this database. Re-applying the
     /// same configuration leaves live work intact. Use a single config writer.
+    /// Accepted deliveries survive changes to mention and reply preferences.
+    /// Reply permission can only be reduced for an existing delivery.
     pub fn configure(&mut self, bindings: &[Binding]) -> Result<()> {
         let mut ids = HashMap::new();
         let mut scopes = std::collections::HashSet::new();
@@ -115,20 +125,34 @@ impl Store {
         if ids == old {
             return Ok(());
         }
-        // A new, more specific scope must fence earlier wide deliveries too.
-        // Never revive old work if the config later reverts.
+        for rule in bindings {
+            if !rule.reply && old.get(&rule.id).is_some_and(|b| b.reply) {
+                tx.execute(
+                    "UPDATE inbox SET can_reply=0 WHERE binding=? AND can_reply=1",
+                    [&rule.id],
+                )?;
+            }
+        }
+        let access: Vec<_> = bindings.iter().cloned().map(access_only).collect();
+        let prior: HashMap<_, _> = previous
+            .into_iter()
+            .map(|rule| (rule.id.clone(), access_only(rule)))
+            .collect();
+        // A new narrow override must still shadow older wide grants.
         {
             let mut select = tx.prepare(
-                "SELECT id,binding,event FROM inbox WHERE revoked=0 AND state!='denied'",
+                "SELECT id,binding,event,state='done' FROM inbox WHERE revoked=0 AND state!='denied'",
             )?;
             let mut rows = select.query([])?;
             let mut revoke = Vec::new();
             while let Some(row) = rows.next()? {
                 let id: String = row.get(1)?;
                 let event: Event = serde_json::from_str(&row.get::<_, String>(2)?)?;
-                if old.get(&id) != ids.get(&id)
-                    || !route(&event, bindings).is_ok_and(|rule| rule.id == id)
-                {
+                let accepted: bool = row.get(3)?;
+                let same_access =
+                    route(&event, &access).is_ok_and(|rule| prior.get(&id) == Some(rule));
+                let needs_mention = !accepted && ids.get(&id).is_some_and(|b| b.require_addressed);
+                if !same_access || (needs_mention && !event.addressed) {
                     revoke.push(row.get::<_, String>(0)?);
                 }
             }
@@ -327,10 +351,14 @@ impl Store {
             id,
         )
     }
+    /// Current permission to post a delayed reply, independent of read access.
+    pub fn can_reply(&self, delivery: &str) -> Result<bool> {
+        can_reply(&self.0, delivery)
+    }
     pub fn send_status(&self, id: &str) -> Result<Status> {
         status(
             &self.0,
-            "SELECT o.state,i.revoked,o.receipt,o.attempts FROM outbox o
+            "SELECT o.state,(i.revoked OR NOT i.can_reply),o.receipt,o.attempts FROM outbox o
             JOIN inbox i ON i.id=o.delivery WHERE o.id=?",
             id,
         )
@@ -366,7 +394,7 @@ impl Store {
             .query_row(
                 "UPDATE outbox SET state='sending',token=?1,due=?2,attempts=attempts+1
             WHERE seq=(SELECT o.seq FROM outbox o JOIN inbox i ON i.id=o.delivery
-              WHERE i.connection=?3 AND i.revoked=0 AND o.state='ready' AND o.due<=?4
+              WHERE i.connection=?3 AND i.revoked=0 AND i.can_reply=1 AND o.state='ready' AND o.due<=?4
               AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.delivery=o.delivery AND p.seq<o.seq
                 AND p.state IN ('ready','sending','unknown')) ORDER BY o.seq LIMIT 1)
             RETURNING id,body,attempts,delivery",
@@ -458,17 +486,20 @@ fn status(db: &Connection, sql: &str, id: &str) -> Result<Status> {
     })?)
 }
 
-fn enqueue(tx: &Transaction<'_>, delivery: &str, report: &str, text: &str) -> Result<String> {
-    if report.trim().is_empty() || text.trim().is_empty() {
-        return Err(Error::Invalid);
-    }
-    let allowed: bool = tx.query_row(
+fn can_reply(db: &Connection, delivery: &str) -> Result<bool> {
+    Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM inbox WHERE id=? AND state='done'
         AND revoked=0 AND can_reply=1)",
         [delivery],
         |r| r.get(0),
-    )?;
-    if !allowed {
+    )?)
+}
+
+fn enqueue(tx: &Transaction<'_>, delivery: &str, report: &str, text: &str) -> Result<String> {
+    if report.trim().is_empty() || text.trim().is_empty() {
+        return Err(Error::Invalid);
+    }
+    if !can_reply(tx, delivery)? {
         return Err(Error::ReplyDenied);
     }
     let id = uid();

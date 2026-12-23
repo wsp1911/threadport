@@ -85,7 +85,7 @@ Return 2xx with a JSON object such as `{"receipt":"turn-87","reply":"Accepted"}`
 | `require_addressed` | Require the provider's mention or direct-message signal |
 | `reply` | Allow replies to the original message. No automatic mirroring of other activity |
 
-The longest matching path wins before access checks. A denial never falls through to a wider binding. Duplicate scopes and IDs are rejected. Removing a rule exposes the parent scope to future events. Pause it instead to continue blocking that scope. Configuration changes permanently fence pending work when the matched rule changes, including narrower overrides. They cannot recall an already submitted external request.
+The longest matching path wins before access checks. A denial never falls through to a wider binding. Duplicate scopes and IDs are rejected. Removing a rule exposes the parent scope to future events. Pause it instead to continue blocking that scope. Changing the destination, actors, enabled state or scope permanently revokes affected deliveries, including those shadowed by narrower overrides. Tightening `require_addressed` filters new and unaccepted messages without revoking completed deliveries. Disabling `reply` blocks new reports, queued replies and retries for existing deliveries. Re-enabling it grants replies only to new arrivals. Check `can_reply` before preparing a delayed report. Configuration changes cannot recall an already submitted external request.
 
 ### GitHub.com
 

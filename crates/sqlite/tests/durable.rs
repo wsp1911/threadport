@@ -194,3 +194,84 @@ fn parallel_connections_share_one_admission_and_one_lease() {
         assert_ne!(claimed, second);
     });
 }
+
+#[test]
+fn mention_changes_filter_new_and_pending_messages_without_revoking_accepted_work() {
+    let mut s = db();
+    let mut a = rule("a", "one");
+    a.require_addressed = false;
+    s.configure(&[a.clone()]).unwrap();
+    let followup = |id| Event {
+        addressed: false,
+        ..message("a", id)
+    };
+    let accepted = s.ingest(&followup("accepted")).unwrap();
+    let w = s.claim(0, 5).unwrap().unwrap();
+    s.complete(&w, 1, "turn", None).unwrap();
+    let pending = s.ingest(&followup("pending")).unwrap();
+    a.require_addressed = true;
+    s.configure(&[a.clone()]).unwrap();
+    assert!(s.delivery_status(&pending.id).unwrap().revoked);
+    assert_eq!(
+        s.ingest(&followup("next")).unwrap().denial,
+        Some(Rejection::NotAddressed)
+    );
+    // Re-evaluating scope on an unrelated edit must not revoke this thread.
+    s.configure(&[a.clone(), rule("b", "two")]).unwrap();
+    assert!(s.delivered_event("one", &accepted.id).unwrap().is_some());
+    s.report(&accepted.id, "result", "ready").unwrap();
+    a.actors = vec!["someone-else".into()];
+    s.configure(&[a]).unwrap();
+    assert!(s.delivery_status(&accepted.id).unwrap().revoked);
+    assert!(s.claim_send("team", 2, 5).unwrap().is_none());
+}
+
+#[test]
+fn reply_opt_out_keeps_input_but_never_replays_queued_or_uncertain_replies() {
+    let mut s = db();
+    let mut a = rule("a", "one");
+    let first = s.ingest(&message("a", "first")).unwrap();
+    let w = s.claim(0, 5).unwrap().unwrap();
+    s.complete(&w, 1, "turn", Some("hello")).unwrap();
+    let sending = s.claim_send("team", 2, 5).unwrap().unwrap();
+    let queued = s.report(&first.id, "next", "done").unwrap();
+    let pending = s.ingest(&message("a", "waiting")).unwrap();
+    a.reply = false;
+    s.configure(&[a.clone()]).unwrap();
+    assert!(s.delivered_event("one", &first.id).unwrap().is_some());
+    assert!(!s.can_reply(&first.id).unwrap());
+    assert!(s.send_status(&queued).unwrap().revoked);
+    assert!(matches!(
+        s.report(&first.id, "late", "no"),
+        Err(Error::ReplyDenied)
+    ));
+    s.settle(&sending, Outcome::Unknown, 3, 0).unwrap();
+    let w = s.claim(3, 5).unwrap().unwrap();
+    assert_eq!(w.id, pending.id);
+    assert!(!w.can_reply);
+    s.complete(&w, 4, "received", None).unwrap();
+    let muted = s
+        .ingest(&Event {
+            reply_to: None,
+            ..message("a", "muted")
+        })
+        .unwrap();
+    a.reply = true;
+    s.configure(&[a]).unwrap();
+    s.reconcile(&sending.reply.id, Outcome::Retryable, 5, 1)
+        .unwrap();
+    assert!(s.claim_send("team", 7, 5).unwrap().is_none());
+    assert!(!s.can_reply(&first.id).unwrap());
+    assert!(!s.can_reply(&pending.id).unwrap());
+    let w = s.claim(7, 5).unwrap().unwrap();
+    assert_eq!(w.id, muted.id);
+    assert!(!w.can_reply);
+    s.complete(&w, 8, "received", None).unwrap();
+    s.ingest(&message("a", "fresh")).unwrap();
+    let w = s.claim(9, 5).unwrap().unwrap();
+    s.complete(&w, 10, "turn", Some("fresh")).unwrap();
+    assert_eq!(
+        s.claim_send("team", 11, 5).unwrap().unwrap().reply.text,
+        "fresh"
+    );
+}
